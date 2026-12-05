@@ -39,6 +39,7 @@ add_library(black-port-ui STATIC
     "${CMAKE_SOURCE_DIR}/ports/macos/overrides/controller_look.c"
     "${CMAKE_SOURCE_DIR}/ports/macos/overrides/controller_monitor.c"
     "${CMAKE_SOURCE_DIR}/ports/macos/overrides/frame_trace.c"
+    "${CMAKE_SOURCE_DIR}/ports/macos/overrides/display_pacing.c"
     "${CMAKE_SOURCE_DIR}/ports/macos/overrides/frame_stats.c"
     "${CMAKE_SOURCE_DIR}/ports/macos/overrides/black_box.c"
     "${CMAKE_SOURCE_DIR}/ports/macos/overrides/frame_wait.c"
@@ -255,6 +256,8 @@ add_executable(black-input-owner tools/macos/input_owner_test.c)
 add_test(NAME macos_input_owner COMMAND black-input-owner)
 add_executable(black-game-clock tools/macos/game_clock_test.c)
 add_test(NAME macos_game_clock COMMAND black-game-clock)
+add_executable(black-display-pacing tools/macos/display_pacing_test.c)
+add_test(NAME macos_display_pacing COMMAND black-display-pacing)
 add_executable(black-audio-routing tools/macos/audio_routing_test.c)
 add_test(NAME macos_audio_routing COMMAND black-audio-routing)
 add_executable(black-audio-pacing tools/macos/audio_pacing_test.c)

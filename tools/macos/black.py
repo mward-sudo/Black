@@ -547,6 +547,10 @@ def play_locked(args, settings_path, data, name, binary, state):
         env["RECOMP_FPSLOG"] = "1"
     if args.presenter_pacing == "legacy":
         env["BLACK_LEGACY_PACING"] = "1"
+    elif args.presenter_pacing == "steady":
+        env["BLACK_TIMER_PACING"] = "1"
+    elif args.presenter_pacing == "link":
+        env["BLACK_DISPLAY_LINK_ONLY"] = "1"
     if args.gamma == "off":
         env["BLACK_GAMMA"] = "off"
     if args.gamma_trace:
@@ -733,7 +737,7 @@ def main():
             sub.add_argument("--gamma", choices=("game", "off"), default="game", help="Apply the game's own brightness/gamma ramp at presentation (default), or keep identity for A/B")
             sub.add_argument("--effect-filter", choices=("box", "off"), default="box", help="Average BLACK's small glow/blur targets over one Xbox texel when the render scale is above 1 (default), or keep the stock copy for A/B")
             sub.add_argument("--gamma-trace", action="store_true", help="Log each new game gamma ramp")
-            sub.add_argument("--presenter-pacing", choices=("steady", "legacy"), default="steady", help="Host presentation pacing; legacy reproduces the upstream extra sleep for comparison")
+            sub.add_argument("--presenter-pacing", choices=("display", "link", "steady", "legacy"), default="display", help="Host presentation pacing: display follows the display (CAMetalDisplayLink, or each guest frame on a steady grid on an adaptive-sync screen); link uses the display link on every screen; steady is the earlier 60 Hz timer and legacy the upstream extra sleep, for comparison")
             sub.add_argument("--gpu-readback", choices=("auto", "always", "on-demand"), default="auto", help="Surface downloads to guest RAM: auto (on-demand at scale >= 2, always at 1x), always (every flip, the old behaviour) or on-demand")
             sub.add_argument("--frame-source", choices=("snapshot", "legacy"), default="snapshot", help="Completed GPU snapshots also at native resolution; legacy selects guest RAM buffers for comparison")
             sub.add_argument("--capture", action="store_true", help="Capture framebuffer images locally")

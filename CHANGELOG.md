@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **Even frame pacing.** At 30 fps the game showed some frames for two
+  refreshes and others for one or three, because the game's 33.3 ms step, the
+  presenter's own 16.7 ms timer and the display's refresh ran on three
+  unrelated clocks. On a fixed-refresh screen the presenter now runs on the
+  display (`CAMetalDisplayLink`) at 30 or 60 Hz with the game, and the game's
+  world timer takes a small, bounded nudge (at most 0.3 ms a frame) that keeps
+  each finished frame midway between two of the display's samples. On an
+  adaptive-sync (VRR) screen the presenter shows each new frame exactly one
+  step after the last, and a 30 fps frame twice so the panel stays in its
+  adaptive range. `--presenter-pacing link|steady|legacy` keeps the display
+  link everywhere, the earlier timer or the original sleep, for comparison.
+
 ## 0.10.2 — 2026-11-12
 
 - **Reticle Shape: one cross, made for aiming.** The cross is now four short

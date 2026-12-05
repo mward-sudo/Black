@@ -30,6 +30,11 @@ foreach(relative IN ITEMS nv2a_glue.c hw/xbox/nv2a/pgraph/gl/surface.c hw/xbox/n
             "static void complete_flip(NV2AState *d)\n{\n    uint64_t black_flip_start = black_trace_ns();\n    unsigned black_draws = s_frame_draws;")
         black_trace_replace(content "    if (!no_dl)\n        pgraph_gl_download_dirty_surfaces(d);\n    capture_hires(d);"
             "    uint64_t black_download_start = black_trace_ns();\n    if (!no_dl)\n        pgraph_gl_download_dirty_surfaces(d);\n    uint64_t black_capture_start = black_trace_ns();\n    black_trace(BLACK_TRACE_DOWNLOAD, s_flips, black_download_start, black_capture_start, no_dl, black_draws);\n    capture_hires(d);\n    uint64_t black_flip_end = black_trace_ns();\n    black_trace(BLACK_TRACE_CAPTURE, s_flips, black_capture_start, black_flip_end, 0, 0);\n    black_trace(BLACK_TRACE_FLIP, s_flips, black_flip_start, black_flip_end, black_draws, 0);")
+        # The flip's end for the world timer's phase lock (display_pacing.h);
+        # unlike the trace, always on.
+        black_trace_replace(content "    black_trace(BLACK_TRACE_FLIP, s_flips, black_flip_start, black_flip_end, black_draws, 0);"
+            "    black_trace(BLACK_TRACE_FLIP, s_flips, black_flip_start, black_flip_end, black_draws, 0);\n    black_DisplayFlip(black_DisplayNow());")
+        string(PREPEND content "#include \"display_pacing.h\"\n")
     elseif(name STREQUAL "surface.c")
         # BLACK's depth/colour aliases converted on the GPU (ports/macos/overrides/xemu_surface_alias.inc).
         black_trace_replace(content "static void surface_get_dimensions(PGRAPHState *pg, unsigned int *width, unsigned int *height);\n"
@@ -161,12 +166,15 @@ black_trace_replace(presenter "        int on = !(aa && strcmp(aa, \"0\") == 0);
     "        int on = !(aa && (strcmp(aa, \"0\") == 0 || strcmp(aa, \"smaa\") == 0));")
 black_trace_replace(presenter "    command = [s_queue commandBuffer];\n    encoder = [command renderCommandEncoderWithDescriptor:pass];"
     "    command = [s_queue commandBuffer];\n    source = black_PostProcess(command, source, drawable);\n    encoder = [command renderCommandEncoderWithDescriptor:pass];")
+# The display link's drawable (fb_present_posix.m in the overrides).
+black_trace_replace(presenter "    drawable = [s_layer nextDrawable];"
+    "    drawable = black_NextDrawable();")
 black_trace_replace(presenter "static int update_pixels(void)\n{"
     "static int black_OriginalUpdatePixels(void)\n{")
 black_trace_replace(presenter "static void render_frame(void)\n{"
     "static void black_OriginalRenderFrame(void)\n{")
 black_trace_replace(presenter "    [command presentDrawable:drawable];"
-    "    if (black_trace_enabled()) {\n        uint32_t black_present_id = (uint32_t)s_fb_frames_presented;\n        uint64_t black_submit_ns = black_trace_ns();\n        uint32_t black_flip_id = xnv2a_flip_count ? xnv2a_flip_count() : 0;\n        [drawable addPresentedHandler:^(id<MTLDrawable> shown) {\n            black_trace(BLACK_TRACE_DISPLAY, black_present_id, black_submit_ns, black_trace_ns(),\n                (uint64_t)(shown.presentedTime * 1000000000.0), black_flip_id);\n        }];\n    }\n    [command presentDrawable:drawable];")
+    "    if (black_trace_enabled()) {\n        uint32_t black_present_id = (uint32_t)s_fb_frames_presented;\n        uint64_t black_submit_ns = black_trace_ns();\n        uint32_t black_flip_id = xnv2a_flip_count ? xnv2a_flip_count() : 0;\n        [drawable addPresentedHandler:^(id<MTLDrawable> shown) {\n            black_trace(BLACK_TRACE_DISPLAY, black_present_id, black_submit_ns, black_trace_ns(),\n                (uint64_t)(shown.presentedTime * 1000000000.0), black_flip_id);\n        }];\n    }\n    black_PresentDrawable(command, drawable);")
 # The DAC gamma ramp (display_gamma.c) is the last step of the scaling pass,
 # as the Xbox applies it to every pixel it sends to the screen.
 black_trace_replace(presenter "    \"fragment float4 fs(Out in [[stage_in]], texture2d<float> tex [[texture(0)]]) {\\n\""

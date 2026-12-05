@@ -1,0 +1,117 @@
+#include "../../ports/macos/overrides/display_pacing.h"
+#include "../../ports/macos/overrides/game_clock.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+/* A 30 fps guest whose flips land a jittered 14-22 ms after each world
+ * deadline, sampled by a presenter on a grid of about one sample per guest
+ * frame. Returns how many samples
+ * showed no new frame or more than one (a held or skipped frame) after the
+ * first two seconds; with the lock off the guest runs on its own clock. */
+static int simulate(uint64_t sample_period, int lock_on, unsigned seconds, uint64_t start_phase)
+{
+    const uint64_t step = 33333333, start = 1000000000;
+    BlackConsolePacer pacer = {0};
+    BlackDisplayLock lock = {0};
+    srand(7);
+    black_console_wait(&pacer, 0, start, step);
+    uint64_t now = start, tick = start + start_phase;
+    uint32_t shown = 0, flips = 0, frame = 0;
+    int bad = 0;
+    while (now < start + (uint64_t)seconds * 1000000000ull) {
+        /* the guest: work, flip, then the world timer's wait for the next step */
+        uint64_t work = 14000000 + (uint64_t)(rand() % 8000000);
+        uint64_t flip_at = now + work;
+        /* the presenter samples every tick before this flip lands */
+        while (tick <= flip_at) {
+            uint32_t advanced = flips - shown;
+            if (tick > start + 2000000000ull && advanced != 1) bad++;
+            shown = flips;
+            tick += sample_period;
+        }
+        flips++;
+        now = flip_at;
+        frame++;
+        if (lock_on)
+            pacer.deadline_ns += (uint64_t)black_display_correction(&lock, flip_at,
+                tick - sample_period, sample_period, now, step);
+        now += black_console_wait(&pacer, frame, now, step);
+    }
+    return bad;
+}
+
+/* Variable refresh: a 30 fps guest whose frames finish a jittered 14-22 ms
+ * into each step, presented on the grid. Returns how many on-screen intervals
+ * after the first two seconds differ from the step by more than 1 ms (with grid off, each frame
+ * is shown as soon as it is ready, as an immediate present does). */
+static int simulate_vrr(int grid, unsigned seconds)
+{
+    const uint64_t step = 33333333, margin = 2000000;
+    uint64_t last = 0, shown_before = 0;
+    int bad = 0;
+    srand(11);
+    for (uint64_t deadline = 0; deadline < (uint64_t)seconds * 1000000000ull; deadline += step) {
+        uint64_t ready = deadline + 14000000 + (uint64_t)(rand() % 8000000);
+        uint64_t shown = grid ? black_vrr_target(last, ready, step, margin) : ready + margin;
+        last = shown;
+        int64_t error = (int64_t)(shown - shown_before) - (int64_t)step;
+        if (deadline > 2000000000ull && (error > 1000000 || error < -1000000)) bad++;
+        shown_before = shown;
+    }
+    return bad;
+}
+
+int main(void)
+{
+    /* the offset is centred and wraps */
+    if (black_display_offset(1000, 1000, 100) != -50) return 1;
+    if (black_display_offset(1050, 1000, 100) != 0) return 2;
+    if (black_display_offset(1099, 1000, 100) != 49) return 3;
+    if (black_display_offset(950, 1000, 100) != 0) return 4;
+    /* 30 fps locks on 30, 60 and 29.97 Hz grids, not on 33 Hz (165 / 5) or 41.25 Hz */
+    if (!black_display_lockable(33333333, 33333333) || !black_display_lockable(33333333, 16666667) ||
+        !black_display_lockable(33333333, 33366700)) return 5;
+    if (black_display_lockable(33333333, 30303030) || black_display_lockable(33333333, 24242424)) return 6;
+    /* stale inputs never steer */
+    BlackDisplayLock lock = {0};
+    if (black_display_correction(&lock, 0, 1000, 33333333, 2000, 33333333)) return 7;
+    if (black_display_correction(&lock, 1000, 1000, 33333333, 1000 + 5 * 33333333ull, 33333333)) return 8;
+    if (black_display_correction(&lock, 1000, 1000, 30303030, 2000, 33333333)) return 9;
+    /* one correction is bounded */
+    if (black_display_correction(&lock, 1000 + 33333333 - 1, 1000, 33333333, 1000 + 33333333, 33333333) !=
+        -BLACK_DISPLAY_MAX_SHIFT_NS) return 10;
+    /* rate hysteresis */
+    if (black_display_rate(60, 30.0) != 30 || black_display_rate(60, 40.0) != 60 ||
+        black_display_rate(30, 40.0) != 30 || black_display_rate(30, 59.0) != 60 ||
+        black_display_rate(60, 10.0) != 60) return 11;
+    /* a 59.94 Hz panel sampled every other refresh: the free-running guest
+     * drifts across the samples and judders; the locked one does not */
+    int worst_free = 0;
+    for (uint64_t phase = 0; phase < 33366700; phase += 4170000) {
+        int free_bad = simulate(33366700, 0, 60, phase);
+        int locked_bad = simulate(33366700, 1, 60, phase);
+        if (free_bad > worst_free) worst_free = free_bad;
+        if (locked_bad) {
+            printf("phase %llu: %d held or skipped frames with the lock\n", (unsigned long long)phase, locked_bad);
+            return 12;
+        }
+    }
+    if (!worst_free) return 13; /* the simulation must reproduce the judder */
+    /* an exact 30 Hz grid too */
+    if (simulate(33333333, 1, 30, 0) || simulate(33333333, 1, 30, 16000000)) return 14;
+    /* the grid: first and late frames go at once, early ones wait, the grid creeps */
+    if (black_vrr_target(0, 1000, 100000, 50) != 1050) return 15;
+    if (black_vrr_target(1000, 200000, 100000, 50) != 200050) return 16;
+    if (black_vrr_target(100000, 160000, 100000, 50) != 200000 - BLACK_VRR_PULL_NS) return 17;
+    if (black_vrr_target(100000, 120000, 100000, 50) != 150000) return 20;
+    if (black_vrr_target(100000, 199990, 100000, 50) != 200040) return 18;
+    int vrr_free = simulate_vrr(0, 60), vrr_grid = simulate_vrr(1, 60);
+    if (!vrr_free || vrr_grid > 5) {
+        printf("variable refresh: %d uneven intervals immediate, %d on the grid\n", vrr_free, vrr_grid);
+        return 19;
+    }
+    printf("Variable refresh: immediate %d uneven intervals in 60 s, grid %d\n", vrr_free, vrr_grid);
+    printf("Display pacing: offsets, lock range, bounds, rate hysteresis; "
+           "free-running worst %d held/skipped frames in 60 s, locked 0: PASS\n", worst_free);
+    return 0;
+}

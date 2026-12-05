@@ -7,6 +7,7 @@
 #include "frame_trace.h"
 #include "frame_stats.h"
 #include "frame_wait.h"
+#include "display_pacing.h"
 #include <pthread.h>
 #include <time.h>
 #include <stdlib.h>
@@ -84,8 +85,13 @@ void sub_000BE3F0(void)
         }
         float step = MEMF(0x2F3A38);
         if (!(step > 0) || !isfinite(step) || step > 0.1f) step = 1.0f / 30.0f;
-        uint64_t wait = black_console_wait(&console_pacer, MEM32(0x2F4368),
-            monotonic_ns(), (uint64_t)llround((double)step * 1000000000.0));
+        uint64_t step_ns = (uint64_t)llround((double)step * 1000000000.0);
+        uint64_t now = monotonic_ns();
+        /* Keep the flips clear of the presenter's display samples
+         * (display_pacing.h); 0 while the display link is not running. */
+        if (console_pacer.initialized && console_pacer.frame != MEM32(0x2F4368))
+            console_pacer.deadline_ns += (uint64_t)black_DisplayWorldShift(now, step_ns);
+        uint64_t wait = black_console_wait(&console_pacer, MEM32(0x2F4368), now, step_ns);
         if (wait) {
             black_frame_wait(wait, getenv("BLACK_LEGACY_WORLD_WAIT") != NULL);
         }
