@@ -30,8 +30,9 @@ static inline int64_t black_display_offset(uint64_t t, uint64_t tick, uint64_t p
 }
 
 /* The phase lock applies only when the guest step is a whole number of sample
- * periods, within 2%: 30 fps on a 30 or 60 Hz grid, not 30 fps on 33 Hz (a
- * fixed 165 Hz panel divided by five), where locking would change game speed. */
+ * periods, within 0.5% (the bounded correction holds about 0.9%): 30 fps on a
+ * 30, 60 or 29.97 Hz grid, not 30 fps on 33 Hz (a fixed 165 Hz panel divided
+ * by five), where locking would change game speed. */
 static inline int black_display_lockable(uint64_t step, uint64_t period)
 {
     if (!step || !period) return 0;
@@ -39,7 +40,16 @@ static inline int black_display_lockable(uint64_t step, uint64_t period)
     if (!k) return 0;
     uint64_t whole = k * period;
     uint64_t error = whole > step ? whole - step : step - whole;
-    return error * 50 <= step;
+    return error * 200 <= step;
+}
+
+/* d brought into [-period/2, period/2): offsets are phases on a circle. */
+static inline int64_t black_display_wrap(int64_t d, int64_t period)
+{
+    d %= period;
+    if (d < -period / 2) d += period;
+    else if (d >= period / 2) d -= period;
+    return d;
 }
 
 typedef struct {
@@ -65,7 +75,10 @@ static inline int64_t black_display_correction(BlackDisplayLock *lock, uint64_t 
         lock->smoothed = offset;
         lock->initialized = 1;
     } else {
-        lock->smoothed += (offset - lock->smoothed) / 4;
+        /* around the circle: flips straddling a sample (offsets near +P/2
+         * and -P/2) average to the sample, not to the safe midpoint */
+        int64_t p = (int64_t)period;
+        lock->smoothed = black_display_wrap(lock->smoothed + black_display_wrap(offset - lock->smoothed, p) / 4, p);
     }
     int64_t shift = -lock->smoothed / 4;
     if (shift > BLACK_DISPLAY_MAX_SHIFT_NS) shift = BLACK_DISPLAY_MAX_SHIFT_NS;
@@ -80,6 +93,40 @@ static inline unsigned black_display_rate(unsigned current, double flips_per_sec
 {
     if (current == 30) return flips_per_second > 42.0 ? 60 : 30;
     return flips_per_second < 36.0 && flips_per_second > 20.0 ? 30 : 60;
+}
+
+/* The display link rate for the guest's rate on a panel refreshing at up to
+ * panel_hz: the slowest whole divisor of the panel's rate at or above the
+ * guest's, within the phase lock's 0.5% (165 Hz: 33 Hz for 30, 82.5 for 60;
+ * 59.94 Hz: 29.97 for 30). A link asked for a rate the panel cannot divide runs
+ * at a slower divisor, and drops frames: 30 Hz on 165 Hz ran at 27.5. */
+static inline double black_link_rate(unsigned guest, double panel_hz)
+{
+    if (panel_hz <= 0) return guest;
+    unsigned n = (unsigned)(panel_hz / guest * 1.005);
+    return n ? panel_hz / n : panel_hz;
+}
+
+/* Whether the display link is losing frames: given the running counts of its
+ * drawables shown and never shown, 1 when over 5% of at least 60 presents in
+ * a window of 2 s or more went unshown. Measured on a built-in 60 Hz screen
+ * the window server scales to the panel: one link frame in three or four
+ * was never shown, though each was ready 12 ms early; the steady timer lost
+ * none there. */
+typedef struct {
+    int started;
+    uint64_t since_ns;
+    uint32_t shown, dropped;
+} BlackDropWatch;
+
+static inline int black_link_dropping(BlackDropWatch *watch, uint32_t shown, uint32_t dropped, uint64_t now_ns)
+{
+    if (watch->started && now_ns - watch->since_ns < 2000000000ull) return 0;
+    uint32_t new_shown = shown - watch->shown, new_dropped = dropped - watch->dropped;
+    int was_started = watch->started;
+    *watch = (BlackDropWatch){1, now_ns, shown, dropped};
+    uint32_t total = new_shown + new_dropped;
+    return was_started && total >= 60 && new_dropped * 20 > total;
 }
 
 /* Variable refresh (adaptive sync). An adaptive-sync panel refreshes when a
@@ -115,6 +162,10 @@ uint64_t black_DisplayNow(void);
 void black_DisplaySample(uint64_t now_ns, uint64_t period_ns);
 void black_DisplayStop(void);
 void black_DisplayFlip(uint64_t now_ns);
+/* Finished guest frames, counted when the frame's snapshot is ready to show. */
+uint32_t black_DisplayFrames(void);
+/* Waits until the count differs from seen or until deadline_ns; returns it. */
+uint32_t black_DisplayWaitFrame(uint32_t seen, uint64_t deadline_ns);
 /* The shift for the world timer's next deadline; 0 unless display pacing runs. */
 int64_t black_DisplayWorldShift(uint64_t now_ns, uint64_t step_ns);
 #endif

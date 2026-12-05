@@ -12,15 +12,19 @@ pacing math, `macos_display_pacing` checks it:
 
 - **Fixed refresh:** the presenter waits on a `CAMetalDisplayLink` at 30 Hz
   while the guest flips about 30 times a second (60 Hz otherwise, with
-  hysteresis). The world timer (`game_timing.c`) moves its next deadline by at
-  most 0.3 ms a frame towards the midpoint between two link samples, only when
-  the step is a whole number of link periods within 2%, and never with a stale
-  sample or flip. In the test's model (a guest with 14-22 ms of work a frame,
+  hysteresis), or at the slowest whole divisor of the panel's rate above that
+  (33 Hz on a fixed 165 Hz panel). The world timer (`game_timing.c`) moves its
+  next deadline by at most 0.3 ms a frame towards the midpoint between two
+  link samples, only when the step is a whole number of link periods within
+  0.5% (the correction can hold about 0.9%), and never with a stale sample or
+  flip. The filter averages the offsets around the circle, so flips straddling
+  a sample are not taken for flips at the midpoint. In the test's model (a guest with 14-22 ms of work a frame,
   sampled every other refresh of a 59.94 Hz panel) the free-running guest held
   or skipped up to 168 frames a minute, depending on the starting phase; with
   the lock it held or skipped none at any phase.
 - **Adaptive sync** (`NSScreen` minimum and maximum refresh intervals differ):
-  no display link. The presenter waits for each guest flip and presents it on
+  no display link, if the range includes 60 Hz. The presenter waits for each
+  finished guest frame (signalled once its snapshot is ready) and presents it on
   a grid of the guest step that sits just after the latest recent finish (a late
   frame moves it later at once; it creeps back 0.02 ms a frame, or half a step
   when a frame is ready before its repeat). A 30 fps frame is presented again
@@ -31,18 +35,34 @@ pacing math, `macos_display_pacing` checks it:
 Measured on an LG ULTRAGEAR+ (165 Hz, adaptive sync 48-165 Hz), fullscreen,
 launched as the app bundle (`run --game-mode`), over 15-20 s of the first
 mission with `--profile-frames` (`display.csv`, the time each guest frame was
-first on screen to the next):
+first on screen to the next; each present is labelled with the snapshot it
+showed):
 
 | Presenter | Within 1 ms of 33.3 ms | Within 2 ms | 5th-95th percentile |
 | --- | --- | --- | --- |
 | steady 60 Hz timer (before) | 27% | 35% | 22.9-43.5 ms |
-| adaptive-sync grid | 78% | 93% | 31.4-34.7 ms |
+| adaptive-sync grid, two runs | 82-84% | 94-95% | 31.9-34.4 ms |
+
+Without the first 3 s of the mission, the grid kept 98-99% of frames within
+2 ms. Runs vary: two earlier runs of the same code gave 88-89%, with more
+frames shown about 3 ms late and the next one early. An A/B of the presenter's
+wait (polling against the frame signal) in one build gave 95-98% and 99%
+respectively, so the difference was the machine, not the wait. Two of eight
+runs left the panel at a fixed 165 Hz (frames of 30.3 and 36.4 ms) although
+the screen reported adaptive sync. The panel or macOS decides whether to
+engage it, and the presenter cannot see the outcome.
+
+With `--presenter-pacing link` the display link on the same panel ran at
+33 Hz and showed 29.9 guest frames a second, each for 30.3 ms or, about three
+times a second, 60.6 ms. Asked for exactly 30 Hz, it ran at 27.5 Hz and
+showed 27.3 frames a second, dropping the rest.
 
 Why this design for adaptive sync was chosen:
 
 - On this panel a display link is offered only divisors of 165 Hz. Asked for
-  30 Hz it ran at about 27.5 Hz (intervals of 36.4, 30.3 and 42.4 ms). Asked
-  for 60 Hz it ran at 55 Hz (18.2 ms).
+  30 Hz it ran at about 27.5 Hz (intervals of 36.4, 30.3 and 42.4 ms), even
+  with 30 Hz as the range's minimum. Asked for 60 Hz it ran at 55 Hz
+  (18.2 ms).
 - `presentDrawable:atTime:` and `presentDrawable:afterMinimumDuration:` were
   also held to the 165 Hz grid.
 - Presents 33.3 ms apart are longer than the panel's longest interval
@@ -52,9 +72,20 @@ Why this design for adaptive sync was chosen:
 - Launched as the bare binary, without the bundle's Game Mode, the panel
   stayed at a fixed 165 Hz with every presenter.
 
-Not yet checked on hardware: the display link path on a fixed 60 Hz screen
-(the MacBook's built-in display) and on ProMotion, and windowed mode on an
-adaptive-sync screen. **129 CTest checks** and **49 Python tests** passed.
+On the MacBook Air's built-in 60 Hz screen (2560x1664 panel, shown scaled
+at 1470x956 points, fullscreen), the display link lost one frame in three or
+four: 12-24% of its drawables were never shown (`presentedTime` 0), in a
+steady beat, although each frame's GPU work ended about 12 ms before the
+refresh it targeted. A frame latency of 2 still lost 14%. The link appeared to
+run at 15 Hz, or alternated 16.7 and 50 ms frames. The steady timer lost none
+(99% of frames within 1 ms of 33.3 ms after 3 s). On the LG the link lost none.
+Display pacing therefore counts the link's unshown drawables and, if more
+than 5% of at least 60 presents in 2 s go unshown, switches to the steady
+timer for that screen. On the built-in screen it switched after its first 2 s window,
+then 99% within 1 ms and no unshown drawables.
+
+Not yet checked on hardware: ProMotion, and windowed mode on an adaptive-sync
+screen. **129 CTest checks** and **49 Python tests** passed.
 
 ## Reticle Shape (0.10.0; the cross redrawn in 0.10.2)
 

@@ -166,6 +166,10 @@ black_trace_replace(presenter "        int on = !(aa && strcmp(aa, \"0\") == 0);
     "        int on = !(aa && (strcmp(aa, \"0\") == 0 || strcmp(aa, \"smaa\") == 0));")
 black_trace_replace(presenter "    command = [s_queue commandBuffer];\n    encoder = [command renderCommandEncoderWithDescriptor:pass];"
     "    command = [s_queue commandBuffer];\n    source = black_PostProcess(command, source, drawable);\n    encoder = [command renderCommandEncoderWithDescriptor:pass];")
+# The presenter's end-of-frame wait (fb_present_posix.m in the overrides); its
+# idle sleep before a framebuffer exists stays a plain sleep.
+black_trace_replace(presenter "        struct timespec delay = { .tv_sec = 0, .tv_nsec = 16666667 };\n        nanosleep(&delay, NULL);\n        frame++;"
+    "        struct timespec delay = { .tv_sec = 0, .tv_nsec = 16666667 };\n        black_PresenterSleep(&delay, NULL);\n        frame++;")
 # The display link's drawable (fb_present_posix.m in the overrides).
 black_trace_replace(presenter "    drawable = [s_layer nextDrawable];"
     "    drawable = black_NextDrawable();")
@@ -174,7 +178,7 @@ black_trace_replace(presenter "static int update_pixels(void)\n{"
 black_trace_replace(presenter "static void render_frame(void)\n{"
     "static void black_OriginalRenderFrame(void)\n{")
 black_trace_replace(presenter "    [command presentDrawable:drawable];"
-    "    if (black_trace_enabled()) {\n        uint32_t black_present_id = (uint32_t)s_fb_frames_presented;\n        uint64_t black_submit_ns = black_trace_ns();\n        uint32_t black_flip_id = xnv2a_flip_count ? xnv2a_flip_count() : 0;\n        [drawable addPresentedHandler:^(id<MTLDrawable> shown) {\n            black_trace(BLACK_TRACE_DISPLAY, black_present_id, black_submit_ns, black_trace_ns(),\n                (uint64_t)(shown.presentedTime * 1000000000.0), black_flip_id);\n        }];\n    }\n    black_PresentDrawable(command, drawable);")
+    "    if (black_trace_enabled()) {\n        uint32_t black_present_id = (uint32_t)s_fb_frames_presented;\n        uint64_t black_submit_ns = black_trace_ns();\n        uint32_t black_flip_id = (uint32_t)s_hr_seq_up;\n        [drawable addPresentedHandler:^(id<MTLDrawable> shown) {\n            black_trace(BLACK_TRACE_DISPLAY, black_present_id, black_submit_ns, black_trace_ns(),\n                (uint64_t)(shown.presentedTime * 1000000000.0), black_flip_id);\n        }];\n    }\n    black_PresentDrawable(command, drawable);")
 # The DAC gamma ramp (display_gamma.c) is the last step of the scaling pass,
 # as the Xbox applies it to every pixel it sends to the screen.
 black_trace_replace(presenter "    \"fragment float4 fs(Out in [[stage_in]], texture2d<float> tex [[texture(0)]]) {\\n\""

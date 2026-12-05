@@ -2,6 +2,7 @@
 #include "../../ports/macos/overrides/game_clock.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <pthread.h>
 
 /* A 30 fps guest whose flips land a jittered 14-22 ms after each world
  * deadline, sampled by a presenter on a grid of about one sample per guest
@@ -61,6 +62,30 @@ static int simulate_vrr(int grid, unsigned seconds)
     return bad;
 }
 
+/* Flips straddling a sample instant, alternately 1 ms before it and 0.5 ms
+ * after: the offsets sit either side of the wrap, so the filter must average
+ * around the circle. Returns the sum of the shifts over 40 flips. */
+static int64_t straddle_shift_sum(void)
+{
+    const uint64_t period = 33333333, tick = 1000000000;
+    BlackDisplayLock lock = {0};
+    int64_t sum = 0;
+    for (int i = 0; i < 40; i++) {
+        uint64_t flip = tick + period + (i & 1 ? 500000 : (uint64_t)-1000000);
+        sum += black_display_correction(&lock, flip, tick, period, flip, period);
+    }
+    return sum;
+}
+
+static void *flip_later(void *unused)
+{
+    (void)unused;
+    struct timespec delay = {0, 20000000};
+    nanosleep(&delay, NULL);
+    black_DisplayFlip(black_DisplayNow());
+    return NULL;
+}
+
 int main(void)
 {
     /* the offset is centred and wraps */
@@ -72,6 +97,25 @@ int main(void)
     if (!black_display_lockable(33333333, 33333333) || !black_display_lockable(33333333, 16666667) ||
         !black_display_lockable(33333333, 33366700)) return 5;
     if (black_display_lockable(33333333, 30303030) || black_display_lockable(33333333, 24242424)) return 6;
+    /* nor on 29.5 Hz: a 1.7% slip, more than the bounded correction can hold */
+    if (black_display_lockable(33333333, 33898305)) return 21;
+    /* the filter averages offsets across the wrap: one steady direction */
+    int64_t straddle = straddle_shift_sum();
+    if (straddle > -30 * BLACK_DISPLAY_MAX_SHIFT_NS && straddle < 30 * BLACK_DISPLAY_MAX_SHIFT_NS) {
+        printf("straddling flips: summed shift %lld\n", (long long)straddle);
+        return 22;
+    }
+    /* the presenter waits for the next finished frame, or until its deadline */
+    uint32_t frames = black_DisplayFrames();
+    uint64_t before = black_DisplayNow();
+    if (black_DisplayWaitFrame(frames, before + 5000000) != frames ||
+        black_DisplayNow() - before < 4000000) return 23;
+    pthread_t thread;
+    pthread_create(&thread, NULL, flip_later, NULL);
+    before = black_DisplayNow();
+    uint32_t woke = black_DisplayWaitFrame(frames, before + 1000000000);
+    pthread_join(thread, NULL);
+    if (woke != frames + 1 || black_DisplayNow() - before > 500000000) return 24;
     /* stale inputs never steer */
     BlackDisplayLock lock = {0};
     if (black_display_correction(&lock, 0, 1000, 33333333, 2000, 33333333)) return 7;
@@ -84,6 +128,21 @@ int main(void)
     if (black_display_rate(60, 30.0) != 30 || black_display_rate(60, 40.0) != 60 ||
         black_display_rate(30, 40.0) != 30 || black_display_rate(30, 59.0) != 60 ||
         black_display_rate(60, 10.0) != 60) return 11;
+    /* the link rate: the slowest whole divisor of the panel at or above the guest */
+    if (black_link_rate(30, 165.0) != 33.0 || black_link_rate(60, 165.0) != 82.5 ||
+        black_link_rate(30, 60.0) != 30.0 || black_link_rate(30, 120.0) != 30.0 ||
+        black_link_rate(30, 59.94) != 29.97 || black_link_rate(60, 50.0) != 50.0 ||
+        black_link_rate(30, 0.0) != 30.0) return 25;
+    /* the link gives way once over 5% of its frames go unshown in 2 s */
+    BlackDropWatch watch = {0};
+    if (black_link_dropping(&watch, 0, 0, 1000000000ull)) return 26;     /* starts the window */
+    if (black_link_dropping(&watch, 30, 15, 2000000000ull)) return 27;   /* 1 s: too soon */
+    if (!black_link_dropping(&watch, 100, 20, 3100000000ull)) return 28; /* 17% over 2.1 s */
+    watch = (BlackDropWatch){0};
+    black_link_dropping(&watch, 0, 0, 0);
+    if (black_link_dropping(&watch, 117, 3, 2000000000ull)) return 29;   /* 2.5% */
+    if (black_link_dropping(&watch, 120, 10, 4000000000ull)) return 30;  /* too few presents */
+    if (!black_link_dropping(&watch, 230, 20, 6000000000ull)) return 31; /* 8% in the next window */
     /* a 59.94 Hz panel sampled every other refresh: the free-running guest
      * drifts across the samples and judders; the locked one does not */
     int worst_free = 0;

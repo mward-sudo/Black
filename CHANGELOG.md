@@ -6,9 +6,13 @@
   refreshes and others for one or three, because the game's 33.3 ms step, the
   presenter's own 16.7 ms timer and the display's refresh ran on three
   unrelated clocks. On a fixed-refresh screen the presenter now runs on the
-  display (`CAMetalDisplayLink`) at 30 or 60 Hz with the game, and the game's
+  display (`CAMetalDisplayLink`) at 30 or 60 Hz with the game (or the next
+  faster rate the panel offers, so no frame is dropped), and the game's
   world timer takes a small, bounded nudge (at most 0.3 ms a frame) that keeps
-  each finished frame midway between two of the display's samples. On an
+  each finished frame midway between two of the display's samples. Where the
+  display link loses frames (more than 5% never shown, as on the MacBook's
+  scaled built-in screen) the presenter goes back to the steady timer for that
+  screen. On an
   adaptive-sync (VRR) screen the presenter shows each new frame exactly one
   step after the last, and a 30 fps frame twice so the panel stays in its
   adaptive range. `--presenter-pacing link|steady|legacy` keeps the display

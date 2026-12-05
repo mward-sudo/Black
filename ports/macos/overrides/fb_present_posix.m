@@ -42,11 +42,24 @@ static int black_StableFrameAvailable(void);
 static id<MTLTexture> black_GammaTexture(void);
 extern unsigned xnv2a_flip_count(void) __attribute__((weak));
 
-/* The presenter's waits: by default on the display link, or for each guest
- * frame on an adaptive-sync screen (display_pacing.h); on a steady 60 Hz
- * deadline with BLACK_TIMER_PACING, or the upstream sleep after every frame
- * with BLACK_LEGACY_PACING. Defined after the presenter source, which they
- * need. */
+/* The presenter's pacing, chosen once: by default the display link on a
+ * fixed-refresh screen and each guest frame on a timed grid on an
+ * adaptive-sync one (display_pacing.h); the display link everywhere with
+ * BLACK_DISPLAY_LINK_ONLY; a steady 60 Hz deadline with BLACK_TIMER_PACING;
+ * the upstream sleep after every frame with BLACK_LEGACY_PACING.
+ * black_PresenterSleep replaces the presenter's end-of-frame sleep
+ * (cmake/BlackGraphicsTrace.cmake). Defined after the presenter source, which
+ * they need. */
+typedef enum { BLACK_PACING_DISPLAY, BLACK_PACING_LINK, BLACK_PACING_TIMER, BLACK_PACING_LEGACY } BlackPacing;
+static BlackPacing black_Pacing(void)
+{
+    static int mode = -1;
+    if (mode < 0)
+        mode = getenv("BLACK_LEGACY_PACING") ? BLACK_PACING_LEGACY
+             : getenv("BLACK_TIMER_PACING") ? BLACK_PACING_TIMER
+             : getenv("BLACK_DISPLAY_LINK_ONLY") ? BLACK_PACING_LINK : BLACK_PACING_DISPLAY;
+    return (BlackPacing)mode;
+}
 static int black_PresenterSleep(const struct timespec *request, struct timespec *remaining);
 static id<CAMetalDrawable> black_NextDrawable(void);
 static void black_PresentDrawable(id<MTLCommandBuffer> command, id<CAMetalDrawable> drawable);
@@ -78,11 +91,9 @@ static int black_TimerSleep(const struct timespec *request)
     return result;
 }
 
-#define nanosleep black_PresenterSleep
 #define xbox_FramebufferWindowStart black_OriginalFramebufferWindowStart
 #define xbox_FramebufferWindowStop black_OriginalFramebufferWindowStop
 #include BLACK_PRESENTER_SOURCE
-#undef nanosleep
 #undef xbox_FramebufferWindowStart
 #undef xbox_FramebufferWindowStop
 #include "port_menu.h"
@@ -98,13 +109,14 @@ static int black_TimerSleep(const struct timespec *request)
  *
  * The rate follows the guest: 30 Hz while it flips about 30 times a second
  * (every frame sampled once), 60 Hz otherwise. A panel that cannot refresh at
- * a multiple of 30 (a fixed 165 Hz one) gets the nearest rate it offers; the
- * world timer's phase lock then stays off (black_display_lockable).
+ * a multiple of 30 (a fixed 165 Hz one) gets the next faster rate it offers
+ * (black_link_rate); the world timer's phase lock then stays off
+ * (black_display_lockable).
  *
  * An adaptive-sync screen gets no display link: the link keeps the panel at
  * fixed divisors of its maximum rate. The presenter waits for each guest frame
  * and presents it at a time on a steady grid instead (black_vrr_target), which
- * the panel follows; BLACK_DISPLAY_LINK_ONLY keeps the link there too. */
+ * the panel follows. */
 @interface BlackDisplayLinkTarget : NSObject <CAMetalDisplayLinkDelegate>
 @end
 static CAMetalDisplayLinkUpdate *s_link_update;
@@ -118,63 +130,72 @@ static int s_link_running;
 }
 @end
 
-static int black_DisplayLinkWanted(void)
-{
-    static int wanted = -1;
-    if (wanted < 0) wanted = !getenv("BLACK_LEGACY_PACING") && !getenv("BLACK_TIMER_PACING");
-    return wanted;
-}
-
-/* The guest's flip rate over the last half second or more, as the 30 or
- * 60 Hz the presenter paces at; returns 1 when the rate changes. */
-static int black_GuestRate(unsigned *rate)
+/* The guest's frame rate over the last half second or more, as the 30 or
+ * 60 Hz both presenter paths pace at; returns 1 when it changes. */
+static unsigned s_guest_rate = 60;
+static int black_GuestRate(void)
 {
     static uint64_t since;
-    static unsigned flips_then;
+    static uint32_t frames_then;
     uint64_t now = black_DisplayNow();
-    unsigned flips = xnv2a_flip_count ? xnv2a_flip_count() : 0;
+    uint32_t frames = black_DisplayFrames();
     if (!since) {
         since = now;
-        flips_then = flips;
+        frames_then = frames;
         return 0;
     }
     if (now - since < 500000000ull) return 0;
-    double per_second = (double)(flips - flips_then) * 1e9 / (double)(now - since);
+    double per_second = (double)(frames - frames_then) * 1e9 / (double)(now - since);
     since = now;
-    flips_then = flips;
-    unsigned wanted = black_display_rate(*rate, per_second);
-    if (wanted == *rate) return 0;
-    *rate = wanted;
+    frames_then = frames;
+    unsigned wanted = black_display_rate(s_guest_rate, per_second);
+    if (wanted == s_guest_rate) return 0;
+    s_guest_rate = wanted;
     fprintf(stderr, "[PACING] presenting at %u Hz (guest %.1f fps)\n", wanted, per_second);
     return 1;
 }
 
-/* Whether the window's screen has adaptive sync, read on the main thread
- * about once a second (the window can move between screens). */
+/* The window's screen, read on the main thread about once a second (the
+ * window can move between screens): its nominal refresh, and whether it has
+ * adaptive sync with a range that includes 60 Hz. */
 static _Atomic int s_vrr_screen;
-static int black_VrrActive(void)
+static _Atomic double s_screen_hz;
+static _Atomic uint32_t s_screen_id;
+static void black_ScreenPoll(void)
 {
-    static int allowed = -1;
     static uint64_t polled;
-    if (allowed < 0) allowed = !getenv("BLACK_DISPLAY_LINK_ONLY");
-    if (!allowed) return 0;
     uint64_t now = black_DisplayNow();
-    if (now - polled >= 1000000000ull) {
-        polled = now;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            NSScreen *screen = s_window.screen;
-            int vrr = screen && screen.maximumRefreshInterval > screen.minimumRefreshInterval * 1.1;
-            if (vrr != atomic_load(&s_vrr_screen)) {
-                atomic_store(&s_vrr_screen, vrr);
-                fprintf(stderr, "[PACING] %s\n", vrr ? "adaptive sync screen: frames on a timed grid"
-                                                     : "fixed refresh screen: presenter on the display link");
-            }
-        });
-    }
-    return atomic_load(&s_vrr_screen);
+    if (now - polled < 1000000000ull) return;
+    polled = now;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSScreen *screen = s_window.screen;
+        const double sixty = 1.0 / 60.0, slack = 1e-4;
+        int vrr = screen && screen.maximumRefreshInterval > screen.minimumRefreshInterval * 1.1 &&
+            screen.minimumRefreshInterval <= sixty + slack && screen.maximumRefreshInterval >= sixty - slack;
+        /* the nominal whole rate: 1 / minimumRefreshInterval reads 60.002 Hz
+         * here, and a link asked for half of that ran at 15 Hz */
+        atomic_store(&s_screen_hz, screen ? (double)screen.maximumFramesPerSecond : 0.0);
+        atomic_store(&s_screen_id, [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue]);
+        if (vrr != atomic_load(&s_vrr_screen)) {
+            atomic_store(&s_vrr_screen, vrr);
+            fprintf(stderr, "[PACING] %s screen\n", vrr ? "adaptive sync" : "fixed refresh");
+        }
+    });
+}
+
+/* Whether to pace on the grid: display pacing on an adaptive-sync screen. */
+static int black_VrrWanted(void)
+{
+    black_ScreenPoll();
+    return black_Pacing() == BLACK_PACING_DISPLAY && atomic_load(&s_vrr_screen);
 }
 
 static CAMetalDisplayLink *s_link;
+/* The link's drawables shown and never shown (counted from their presented
+ * handlers), and the screen on which display pacing gave the link up for the
+ * steady timer, plus one (0 for none). */
+static _Atomic uint32_t s_link_shown, s_link_dropped;
+static uint32_t s_link_failed_screen;
 static void black_DisplayLinkEnd(void)
 {
     [s_link invalidate];
@@ -189,30 +210,35 @@ static void black_DisplayLinkEnd(void)
 static int black_DisplayLinkWait(void)
 {
     static BlackDisplayLinkTarget *target;
-    static unsigned rate;
     static CFTimeInterval last_target;
     static uint64_t period;
+    static double requested;
+    static BlackDropWatch watch;
+    black_GuestRate();
+    double rate = black_link_rate(s_guest_rate, atomic_load(&s_screen_hz));
     if (!s_link) {
         if (!target) target = [[BlackDisplayLinkTarget alloc] init];
         s_link = [[CAMetalDisplayLink alloc] initWithMetalLayer:s_layer];
         s_link.delegate = target;
         s_link.preferredFrameLatency = 1.0f;
-        rate = 60;
-        s_link.preferredFrameRateRange = CAFrameRateRangeMake(60.0f, 60.0f, 60.0f);
         [s_link addToRunLoop:[NSRunLoop currentRunLoop] forMode:NSDefaultRunLoopMode];
         s_link_running = 1;
+        requested = 0;
+        watch.started = 0;
+    }
+    if (rate != requested) {
+        s_link.preferredFrameRateRange = CAFrameRateRangeMake((float)rate, (float)rate, (float)rate);
+        requested = rate;
         last_target = 0;
         period = 0;
     }
     /* an update the last frame did not use is stale */
     [s_link_update release];
     s_link_update = nil;
-    if (black_GuestRate(&rate))
-        s_link.preferredFrameRateRange = CAFrameRateRangeMake((float)rate, (float)rate, (float)rate);
     /* While the link is paused (the window hidden) keep checking for the
      * presenter's end, which joins this thread, and for a move to an
      * adaptive-sync screen. */
-    while (!s_link_update && s_running && !black_VrrActive()) {
+    while (!s_link_update && s_running && !black_VrrWanted()) {
         @autoreleasepool {
             [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
                                      beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
@@ -231,76 +257,94 @@ static int black_DisplayLinkWait(void)
     if (interval > 2e6 && interval < 1e8)
         period = period ? period + (int64_t)((int64_t)interval - (int64_t)period) / 8 : (uint64_t)interval;
     if (period) black_DisplaySample(black_DisplayNow(), period);
+    if (black_Pacing() == BLACK_PACING_DISPLAY &&
+        black_link_dropping(&watch, atomic_load(&s_link_shown), atomic_load(&s_link_dropped), black_DisplayNow())) {
+        fprintf(stderr, "[PACING] display link losing frames on this screen: steady timer instead\n");
+        s_link_failed_screen = atomic_load(&s_screen_id) + 1;
+        black_DisplayLinkEnd();
+    }
     return 0;
 }
 
-/* Adaptive sync: wait for the next guest flip (at most 50 ms, so a paused
- * guest still repaints), then present it on the grid (display_pacing.h). A
- * 30 fps frame is presented again half a step later: an adaptive-sync range
- * starts above 30 Hz (48 Hz here), and a panel left longer than its longest
- * interval falls back to fixed refresh, so the grid runs at 60 Hz. */
-static unsigned s_vrr_rate = 60;
-static int s_vrr_new_frame;
-static uint64_t s_vrr_last_target, s_vrr_repeat_at, s_vrr_present_at;
+/* Adaptive sync: wait for the next finished guest frame (at most 50 ms, so a
+ * paused guest still repaints), then present it on the grid
+ * (display_pacing.h). A 30 fps frame is presented again half a step later: an
+ * adaptive-sync range starts above 30 Hz (48 Hz here), and a panel left longer
+ * than its longest interval falls back to fixed refresh, so the grid runs at
+ * 60 Hz. Cleared when the presenter changes path. */
 #define BLACK_VRR_MARGIN_NS 3000000ull /* submission to the GPU's last pass */
+static struct {
+    uint32_t seen;        /* the latest guest frame taken for presentation */
+    int new_frame;        /* this present shows it for the first time */
+    uint64_t last_target; /* the grid: the latest new frame's time, 0 for none */
+    uint64_t repeat_at;   /* when to show it again, 0 for never */
+    uint64_t present_at;  /* this present's time when it is the repeat */
+} s_vrr;
+
 static int black_VrrWait(void)
 {
-    static uint32_t seen;
-    black_GuestRate(&s_vrr_rate);
-    uint64_t start = black_DisplayNow();
-    s_vrr_new_frame = 0;
-    s_vrr_present_at = 0;
-    while (s_running) {
-        uint32_t flips = xnv2a_flip_count ? xnv2a_flip_count() : 0;
-        uint64_t now = black_DisplayNow();
-        if (flips != seen) {
-            seen = flips;
-            s_vrr_new_frame = 1;
-            break;
-        }
-        if (s_vrr_repeat_at && now + BLACK_VRR_MARGIN_NS >= s_vrr_repeat_at) {
-            s_vrr_present_at = s_vrr_repeat_at;
-            s_vrr_repeat_at = 0;
-            break;
-        }
-        if (now - start > 50000000ull) break;
-        struct timespec poll = {0, 500000};
-        nanosleep(&poll, NULL);
+    black_GuestRate();
+    s_vrr.new_frame = 0;
+    s_vrr.present_at = 0;
+    uint64_t deadline = black_DisplayNow() + 50000000ull;
+    if (s_vrr.repeat_at && s_vrr.repeat_at - BLACK_VRR_MARGIN_NS < deadline)
+        deadline = s_vrr.repeat_at - BLACK_VRR_MARGIN_NS;
+    uint32_t frames = black_DisplayWaitFrame(s_vrr.seen, deadline);
+    if (frames != s_vrr.seen) {
+        s_vrr.seen = frames;
+        s_vrr.new_frame = 1;
+    } else if (s_vrr.repeat_at && black_DisplayNow() + BLACK_VRR_MARGIN_NS >= s_vrr.repeat_at) {
+        s_vrr.present_at = s_vrr.repeat_at;
+        s_vrr.repeat_at = 0;
+    } else {
+        s_vrr.last_target = 0; /* no frame for 50 ms: the next one starts a new grid */
     }
-    if (!s_vrr_new_frame && !s_vrr_present_at) s_vrr_last_target = 0;
     return 0;
 }
 
 static void black_PresentDrawable(id<MTLCommandBuffer> command, id<CAMetalDrawable> drawable)
 {
-    uint64_t now = black_DisplayNow(), at = s_vrr_present_at;
-    if (s_vrr_new_frame && !s_link_running) {
-        uint64_t step = 1000000000ull / s_vrr_rate;
-        at = black_vrr_target(s_vrr_last_target, now, step, BLACK_VRR_MARGIN_NS);
-        s_vrr_last_target = at;
-        s_vrr_repeat_at = s_vrr_rate == 30 ? at + step / 2 : 0;
+    uint64_t now = black_DisplayNow(), at = s_vrr.present_at;
+    if (s_vrr.new_frame) {
+        uint64_t step = 1000000000ull / s_guest_rate;
+        at = black_vrr_target(s_vrr.last_target, now, step, BLACK_VRR_MARGIN_NS);
+        s_vrr.last_target = at;
+        s_vrr.repeat_at = s_guest_rate == 30 ? at + step / 2 : 0;
     }
-    s_vrr_new_frame = 0;
-    s_vrr_present_at = 0;
+    s_vrr.new_frame = 0;
+    s_vrr.present_at = 0;
     /* A timed present (presentDrawable:atTime:) keeps the panel on fixed
      * refresh; an immediate one at the grid time lets it follow. */
     if (at > now + BLACK_VRR_MARGIN_NS) black_frame_wait(at - BLACK_VRR_MARGIN_NS - now, 0);
+    if (s_link_running)
+        [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+            atomic_fetch_add(shown.presentedTime > 0 ? &s_link_shown : &s_link_dropped, 1);
+        }];
     [command presentDrawable:drawable];
 }
 
 static int black_PresenterSleep(const struct timespec *request, struct timespec *remaining)
 {
-    static int legacy = -1;
-    if (legacy < 0)
-        legacy = getenv("BLACK_LEGACY_PACING") != NULL;
-    if (legacy)
-        return nanosleep(request, remaining);
-    if (black_DisplayLinkWanted() && s_layer) {
-        if (!black_VrrActive()) return black_DisplayLinkWait();
-        if (s_link) black_DisplayLinkEnd();
-        return black_VrrWait();
+    static int was_vrr = -1;
+    switch (black_Pacing()) {
+    case BLACK_PACING_LEGACY: return nanosleep(request, remaining);
+    case BLACK_PACING_TIMER: return black_TimerSleep(request);
+    case BLACK_PACING_DISPLAY:
+    case BLACK_PACING_LINK: break;
     }
-    return black_TimerSleep(request);
+    if (!s_layer) return black_TimerSleep(request);
+    int vrr = black_VrrWanted();
+    if (vrr != was_vrr) {
+        /* a move between screens: each path starts afresh */
+        if (s_link) black_DisplayLinkEnd();
+        memset(&s_vrr, 0, sizeof s_vrr);
+        was_vrr = vrr;
+    }
+    if (vrr) return black_VrrWait();
+    /* a screen where the link lost frames keeps the steady timer */
+    if (black_Pacing() == BLACK_PACING_DISPLAY && s_link_failed_screen == atomic_load(&s_screen_id) + 1)
+        return black_TimerSleep(request);
+    return black_DisplayLinkWait();
 }
 
 /* The drawable for the presenter's next frame: the display link's, which the
